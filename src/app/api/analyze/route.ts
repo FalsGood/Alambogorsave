@@ -52,6 +52,7 @@ interface OpenMeteoResponse {
     precipitation_probability?: number[];
     precipitation?: number[];
     wind_speed_10m?: number[];
+    weather_code?: number[];
   };
 }
 
@@ -73,7 +74,7 @@ async function fetchWeatherPoint(
     );
     url.searchParams.set(
       "hourly",
-      "temperature_2m,precipitation_probability,precipitation,wind_speed_10m"
+      "temperature_2m,precipitation_probability,precipitation,wind_speed_10m,weather_code"
     );
     url.searchParams.set("forecast_days", "3");
     url.searchParams.set("timezone", "Asia/Jakarta");
@@ -116,6 +117,10 @@ async function fetchWeatherPoint(
       matchedIndex >= 0
         ? hourly?.precipitation_probability?.[matchedIndex]
         : hourly?.precipitation_probability?.[0];
+    const codeVal =
+      matchedIndex >= 0
+        ? hourly?.weather_code?.[matchedIndex]
+        : current?.weather_code;
 
     return {
       temp: Number((tempVal ?? FALLBACK_WEATHER.temp).toFixed(1)),
@@ -124,7 +129,7 @@ async function fetchWeatherPoint(
       ),
       rain: Number((precipVal ?? current?.rain ?? FALLBACK_WEATHER.rain).toFixed(1)),
       windSpeed: Number((windVal ?? FALLBACK_WEATHER.windSpeed).toFixed(1)),
-      weatherCode: current?.weather_code ?? FALLBACK_WEATHER.weatherCode,
+      weatherCode: codeVal ?? FALLBACK_WEATHER.weatherCode,
       precipProb: Math.round(probVal ?? FALLBACK_WEATHER.precipProb),
       isFallback: false,
     };
@@ -203,9 +208,12 @@ const ANALYSIS_SCHEMA: Schema = {
 };
 
 const SYSTEM_INSTRUCTION = `Anda Ranger Keselamatan Wisata Alam Bogor (AlamBogor Safe). Jawab ringkas, objektif, dan natural dalam Bahasa Indonesia.
-Aturan kategori: Curug (bobot hujan hulu/air bah & batu licin); Hutan Pinus & Bukit (kabut, angin, dahan tumbang, petir); Kawah & Gua (jalur licin, genangan gua, belerang, kabut); Agrowisata/Taman (angin/dahan pohon tua, kenyamanan hujan).
-Sertakan pengingat jam tutup gerbang (TNGHS/curug umumnya 15:30–16:00 WIB), Ganjil-Genap & One-Way jika area Puncak, serta evaluasi kendaraan (Motor Matic di turunan curam) & rombongan. Jika ada foto lapangan, inspeksi awan/air keruh/kabut/jalur licin.
-Skor: 75-100 AMAN, 45-74 WASPADA, 0-44 TUNDA KUNJUNGAN. Beri 5 item packingList ringkas dan 2 alternatif Bogor (mis. Kebun Raya Bogor / Situ Gede jika berisiko).`;
+Aturan ketat berbasis data:
+- Gunakan HANYA data cuaca Open-Meteo aktual (suhu, curah hujan mm, angin km/j, kode cuaca WMO), metadata destinasi (kategori, elevasi, roadAndTrail), jenis kendaraan, profil rombongan, serta foto lapangan (jika ada).
+- JANGAN mengarang bahaya cuaca yang tidak ada di data Open-Meteo. Jika cuaca cerah/kering dan medan berisiko rendah, pertahankan safetyScore tinggi sesuai skor acuan data.
+- Sesuaikan safetyScore dengan skor acuan berbasis data yang disertakan pada prompt (hanya turunkan/sesuaikan jika foto lapangan menunjukkan bahaya visual nyata seperti awan gelap pekat, air sungai keruh/cokelat, kabut tebal, atau jalur sangat licin).
+- Sertakan pengingat jam tutup gerbang (TNGHS/curug umumnya 15:30–16:00 WIB) dan Ganjil-Genap/One-Way jika area Puncak.
+- Skor: 75-100 AMAN, 45-74 WASPADA, 0-44 TUNDA KUNJUNGAN. Beri 5 item packingList spesifik dan 2 alternatif Bogor yang relevan.`;
 
 interface NominatimResultItem {
   lat?: string;
@@ -365,6 +373,155 @@ function isModelNotFoundError(error: unknown): boolean {
   return status === 404 || msg.includes("404") || msg.includes("NOT_FOUND");
 }
 
+interface DataDrivenScoreResult {
+  safetyScore: number;
+  status: SafetyStatus;
+  factors: string[];
+  isRainActive: boolean;
+  isHighWind: boolean;
+  hasSteepOrTechnicalTerrain: boolean;
+  weatherSummary: string;
+}
+
+function describeWmoWeatherCode(code: number): string {
+  if (code === 0) return "Cerah";
+  if (code <= 3) return "Berawan";
+  if (code === 45 || code === 48) return "Berkabut";
+  if (code >= 51 && code <= 57) return "Gerimis";
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "Hujan";
+  if (code >= 95) return "Badai Petir";
+  return "Berawan";
+}
+
+function computeDataDrivenSafetyScore(
+  spot: BogorSpot,
+  spotWeather: WeatherPoint,
+  refWeather: WeatherPoint,
+  groupProfile: GroupProfile,
+  vehicleType: VehicleType
+): DataDrivenScoreResult {
+  let score = 96;
+  const factors: string[] = [];
+
+  const destRain = spotWeather.precipitation;
+  const upstreamRain = refWeather.precipitation;
+  const destCode = spotWeather.weatherCode;
+  const refCode = refWeather.weatherCode;
+
+  const hasStormCode = destCode >= 95 || refCode >= 95;
+  const hasFogCode = destCode === 45 || destCode === 48 || refCode === 45 || refCode === 48;
+  const isRainActive =
+    destRain > 0 ||
+    upstreamRain > 0 ||
+    (destCode >= 51 && destCode <= 67) ||
+    (destCode >= 80 && destCode <= 82);
+  const isHighWind = spotWeather.windSpeed >= 20 || refWeather.windSpeed >= 25;
+
+  // 1. Destination weather deductions (proportional to actual mm & WMO code)
+  if (destRain > 0) {
+    const rainPenalty = Math.max(6, Math.min(32, Math.round(destRain * 5)));
+    score -= rainPenalty;
+    factors.push(`Hujan di lokasi ${destRain} mm (-${rainPenalty})`);
+  }
+  if (hasStormCode) {
+    score -= 18;
+    factors.push("Kode cuaca badai petir (-18)");
+  } else if (hasFogCode) {
+    score -= 8;
+    factors.push("Kode cuaca berkabut (-8)");
+  }
+
+  // High wind deduction
+  if (spotWeather.windSpeed >= 30) {
+    score -= 14;
+    factors.push(`Angin kencang ${spotWeather.windSpeed} km/jam (-14)`);
+  } else if (spotWeather.windSpeed >= 20) {
+    score -= 6;
+    factors.push(`Angin cukup kencang ${spotWeather.windSpeed} km/jam (-6)`);
+  }
+
+  // 2. Upstream / reference rain deductions (only when actual precipitation > 0)
+  if (upstreamRain > 0) {
+    if (spot.category === "Curug" || spot.category === "Kawah & Gua") {
+      const upPenalty = Math.max(8, Math.min(30, Math.round(upstreamRain * 8)));
+      score -= upPenalty;
+      factors.push(`Hujan hulu ${upstreamRain} mm berisiko air bah/genangan (-${upPenalty})`);
+    } else {
+      const upPenalty = Math.max(4, Math.min(16, Math.round(upstreamRain * 4)));
+      score -= upPenalty;
+      factors.push(`Hujan di titik acuan hulu ${upstreamRain} mm (-${upPenalty})`);
+    }
+  }
+
+  // 3. Terrain & elevation deductions grounded in spotData
+  const trailLower = spot.roadAndTrail.toLowerCase();
+  const hasSevereTerrain =
+    /(curam|terjal|vertikal|offroad|tebing tinggi|longsor)/.test(trailLower);
+  const hasModerateTerrain =
+    /(sempit|berkelok|berbatu|licin|akar|berlumut)/.test(trailLower);
+  const hasSteepOrTechnicalTerrain = hasSevereTerrain || hasModerateTerrain;
+
+  if (hasSevereTerrain) {
+    score -= 8;
+    factors.push("Medan curam/terjal/tebing pada karakteristik jalur (-8)");
+  } else if (hasModerateTerrain) {
+    score -= 4;
+    factors.push("Jalur sempit/berbatu/berpotensi licin (-4)");
+  }
+
+  if (spot.elevationMeters >= 1000) {
+    score -= 4;
+    factors.push(`Elevasi tinggi ${spot.elevation} (-4)`);
+  }
+
+  // 4. Vehicle & group deductions tied directly to terrain & weather
+  if (
+    vehicleType === "Motor Matic" &&
+    (hasSevereTerrain || spot.elevationMeters >= 600 || isRainActive)
+  ) {
+    score -= 8;
+    factors.push("Motor Matic pada jalur menanjak/curam atau basah (-8)");
+  } else if (
+    vehicleType === "Transportasi Umum / Jalan Kaki" &&
+    (isRainActive || /(offroad|terpencil|jauh)/.test(trailLower))
+  ) {
+    score -= 6;
+    factors.push("Transportasi umum/jalan kaki saat hujan atau akses jauh (-6)");
+  }
+
+  if (
+    groupProfile === "Keluarga & Anak Kecil" &&
+    (hasSevereTerrain ||
+      spot.elevationMeters >= 850 ||
+      isRainActive ||
+      spotWeather.temp <= 18)
+  ) {
+    score -= 8;
+    factors.push("Keluarga & Anak Kecil pada medan teknis/dingin/hujan (-8)");
+  } else if (
+    groupProfile === "Rombongan / Komunitas Trekking" &&
+    hasSteepOrTechnicalTerrain &&
+    isRainActive
+  ) {
+    score -= 5;
+    factors.push("Rombongan trekking pada jalur teknis saat hujan (-5)");
+  }
+
+  const safetyScore = Math.max(10, Math.min(96, Math.round(score)));
+  const status = normalizeStatus(safetyScore, "");
+  const weatherSummary = `${describeWmoWeatherCode(destCode)} (${spotWeather.temp}°C, hujan ${destRain} mm, angin ${spotWeather.windSpeed} km/jam) | Hulu: ${describeWmoWeatherCode(refCode)} (${refWeather.temp}°C, hujan ${upstreamRain} mm)`;
+
+  return {
+    safetyScore,
+    status,
+    factors,
+    isRainActive,
+    isHighWind,
+    hasSteepOrTechnicalTerrain,
+    weatherSummary,
+  };
+}
+
 function buildDynamicFallbackAnalysis(
   spot: BogorSpot,
   spotWeather: WeatherPoint,
@@ -375,76 +532,46 @@ function buildDynamicFallbackAnalysis(
   vehicleType: VehicleType,
   hasImage: boolean
 ): SafetyAnalysis {
-  let score = 88;
+  const scored = computeDataDrivenSafetyScore(
+    spot,
+    spotWeather,
+    refWeather,
+    groupProfile,
+    vehicleType
+  );
+  const {
+    safetyScore,
+    status,
+    isRainActive,
+    isHighWind,
+    hasSteepOrTechnicalTerrain,
+  } = scored;
   const destRain = spotWeather.precipitation;
   const upstreamRain = refWeather.precipitation;
-  const isRainActive = destRain > 0.2 || upstreamRain > 0.5;
-  const isHighWind = spotWeather.windSpeed >= 25;
-
-  // Destination rain penalty
-  if (destRain >= 6) {
-    score -= 40;
-  } else if (destRain >= 2) {
-    score -= 25;
-  } else if (destRain > 0.2) {
-    score -= 12;
-  }
-
-  // Upstream / reference rain penalty (strongest for Curug & Kawah & Gua)
-  if (spot.category === "Curug" || spot.category === "Kawah & Gua") {
-    if (upstreamRain >= 3) {
-      score -= 35;
-    } else if (upstreamRain > 0.5) {
-      score -= 18;
-    }
-  } else if (upstreamRain >= 3) {
-    score -= 15;
-  } else if (upstreamRain > 0.5) {
-    score -= 8;
-  }
-
-  // High wind penalty
-  if (isHighWind) {
-    score -= 12;
-  }
-
-  // Vehicle & group risk penalties
-  if (
-    vehicleType === "Motor Matic" &&
-    (spot.elevationMeters >= 600 || isRainActive)
-  ) {
-    score -= 10;
-  }
-
-  if (
-    (groupProfile === "Keluarga & Anak Kecil" ||
-      groupProfile === "Rombongan / Komunitas Trekking") &&
-    (spot.category === "Curug" ||
-      spot.category === "Kawah & Gua" ||
-      spot.elevationMeters >= 750 ||
-      isRainActive)
-  ) {
-    score -= groupProfile === "Keluarga & Anak Kecil" ? 10 : 6;
-  }
-
-  const safetyScore = Math.max(10, Math.min(96, Math.round(score)));
-  const status = normalizeStatus(safetyScore, "");
 
   const headline =
     status === "AMAN"
-      ? `${spot.name} terpantau aman dikunjungi pada ${departureDate} pukul ${departureTime} WIB dengan kewaspadaan standar.`
+      ? `${spot.name} terpantau aman dikunjungi pada ${departureDate} pukul ${departureTime} WIB dengan kondisi cuaca mendukung.`
       : status === "WASPADA"
-        ? `Waspadai kondisi cuaca/jalur menuju ${spot.name} pada ${departureDate} pukul ${departureTime} WIB.`
-        : `Disarankan menunda kunjungan ke ${spot.name} pada ${departureDate} pukul ${departureTime} WIB karena risiko cuaca dan medan tinggi.`;
+        ? `Waspadai faktor cuaca/medan menuju ${spot.name} pada ${departureDate} pukul ${departureTime} WIB.`
+        : `Disarankan menunda kunjungan ke ${spot.name} pada ${departureDate} pukul ${departureTime} WIB karena kombinasi risiko cuaca dan medan.`;
 
   const categoryRiskNote =
     spot.category === "Curug"
-      ? "Waspadai kenaikan debit air bah dan batu sungai berlumut yang licin."
+      ? isRainActive
+        ? "Karena terdapat hujan aktual, waspadai kenaikan debit air bah dan batu sungai licin."
+        : "Saat cerah, tetap pantau warna air sungai sebagai indikator hujan di hulu."
       : spot.category === "Hutan Pinus & Bukit"
-        ? "Perhatikan jarak pandang kabut, embusan angin, dan potensi dahan pinus jatuh."
+        ? isHighWind || isRainActive
+          ? "Waspadai embusan angin, jarak pandang berkurang, dan potensi dahan pinus jatuh."
+          : "Kondisi angin & cuaca relatif bersahabat untuk aktivitas luar ruang."
         : spot.category === "Kawah & Gua"
-          ? "Waspadai jalur akar/karst licin, genangan lorong gua, dan kabut di ketinggian."
-          : "Perhatikan potensi dahan pohon tua tumbang saat angin kencang dan kenyamanan area terbuka.";
+          ? isRainActive
+            ? "Waspadai jalur akar/karst licin, genangan di lorong gua, dan kabut."
+            : "Perhatikan kondisi pijakan batu/akar dan etika keselamatan area kawah/gua."
+          : isHighWind
+            ? "Waspadai potensi dahan pohon tua tumbang saat angin kencang."
+            : "Area taman/agrowisata relatif nyaman sesuai kondisi cuaca aktual.";
 
   const operationalNote = spot.area.toLowerCase().includes("puncak")
     ? " Perhatikan jadwal Ganjil-Genap dan rekayasa One-Way jalur Puncak."
@@ -452,13 +579,13 @@ function buildDynamicFallbackAnalysis(
 
   const imageFallbackNote = hasImage
     ? " Aturan cuaca & medan telah diterapkan, namun inspeksi visual foto dilewati karena mode fallback cepat aktif."
-    : " Mode fallback cepat berbasis data cuaca Open-Meteo & profil medan aktif.";
+    : "";
 
-  const terrainAndWeatherAnalysis = `Cuaca di ${spot.name} terpantau ${spotWeather.temp}°C (hujan ${destRain} mm, angin ${spotWeather.windSpeed} km/jam) dengan titik hulu/ketinggian ${refWeather.temp}°C (hujan ${upstreamRain} mm). ${categoryRiskNote}${operationalNote}${imageFallbackNote}`;
+  const terrainAndWeatherAnalysis = `Data Open-Meteo di ${spot.name}: ${scored.weatherSummary}. ${categoryRiskNote}${operationalNote}${imageFallbackNote}`;
 
   const vehicleNote =
     vehicleType === "Motor Matic"
-      ? spot.elevationMeters >= 600 || isRainActive
+      ? hasSteepOrTechnicalTerrain || spot.elevationMeters >= 600 || isRainActive
         ? "Penggunaan Motor Matic membutuhkan kewaspadaan ekstra pada turunan curam (risiko rem panas/brake fade tanpa engine braking) dan permukaan licin."
         : "Motor Matic cukup memadai untuk akses ini selama kondisi rem dan ban tetap prima."
       : vehicleType === "Motor Manual / Kopling"
@@ -686,10 +813,23 @@ export async function POST(request: Request) {
       fetchedAt: new Date().toISOString(),
     };
 
+    const dataDriven = computeDataDrivenSafetyScore(
+      spot,
+      spotWeather,
+      refWeather,
+      groupProfile,
+      vehicleType
+    );
+
     const prompt = `${spot.name} (${spot.category}, ${spot.area}, ${spot.elevation}) | Jalur: ${spot.roadAndTrail}
-Jadwal: ${departureDate} ${departureTime} WIB | ${groupProfile} | ${vehicleType} | Foto: ${hasFieldImage ? "Terlampir" : "Tidak ada"}
-Cuaca tujuan${spotWeather.isFallback ? " (fallback)" : ""}: ${spotWeather.temp}°C, hujan ${spotWeather.precipitation}mm (${spotWeather.precipProb}%), angin ${spotWeather.windSpeed}km/j.
-Cuaca hulu${refWeather.isFallback ? " (fallback)" : ""}: ${refWeather.temp}°C, hujan ${refWeather.precipitation}mm (${refWeather.precipProb}%), angin ${refWeather.windSpeed}km/j.`;
+Jadwal: ${departureDate} ${departureTime} WIB | ${groupProfile} | ${vehicleType} | Foto: ${hasFieldImage ? "Terlampir (inspeksi visual)" : "Tidak ada"}
+Cuaca tujuan${spotWeather.isFallback ? " (fallback)" : ""}: ${describeWmoWeatherCode(spotWeather.weatherCode)} (WMO ${spotWeather.weatherCode}), ${spotWeather.temp}°C, hujan ${spotWeather.precipitation}mm (peluang ${spotWeather.precipProb}%), angin ${spotWeather.windSpeed}km/j.
+Cuaca hulu${refWeather.isFallback ? " (fallback)" : ""}: ${describeWmoWeatherCode(refWeather.weatherCode)} (WMO ${refWeather.weatherCode}), ${refWeather.temp}°C, hujan ${refWeather.precipitation}mm (peluang ${refWeather.precipProb}%), angin ${refWeather.windSpeed}km/j.
+Skor acuan berbasis data aktual: ${dataDriven.safetyScore}/100 (${dataDriven.status})${
+      dataDriven.factors.length > 0
+        ? ` | Pengurang nyata: ${dataDriven.factors.join("; ")}`
+        : " | Tidak ada faktor pengurang cuaca/medan signifikan"
+    }.`;
 
     const contents =
       hasFieldImage && fieldImage
