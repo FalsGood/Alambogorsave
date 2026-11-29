@@ -27,7 +27,11 @@ import {
   Wind,
 } from "lucide-react";
 import type { BogorSpot } from "@/data/spotData";
-import type { AnalyzeResponse, SafetyStatus } from "@/types/safety";
+import type {
+  AnalyzeResponse,
+  LocationStatus,
+  SafetyStatus,
+} from "@/types/safety";
 
 interface SafetyDashboardProps {
   selectedSpot: BogorSpot;
@@ -112,13 +116,69 @@ function getEmergencyFacilityInfo(area: string): EmergencyFacilityInfo {
   };
 }
 
+interface LocationMatchBannerProps {
+  spot: BogorSpot;
+  locationStatus: LocationStatus;
+  resolvedLabel?: string;
+  locationNote?: string;
+}
+
+function LocationMatchBanner({
+  spot,
+  locationStatus,
+  resolvedLabel,
+  locationNote,
+}: LocationMatchBannerProps) {
+  if (locationStatus === "fallback_bogor") {
+    return (
+      <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-950">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 rounded-full bg-amber-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+            <AlertTriangle className="h-3 w-3" />
+            Lokasi Spesifik Tidak Ditemukan — Pakai Acuan Bogor (Cek Ejaan)
+          </span>
+          <span className="font-mono text-[11px] text-amber-800">
+            {spot.coords.lat.toFixed(4)}, {spot.coords.lon.toFixed(4)}
+          </span>
+        </div>
+        <p className="mt-1.5 leading-relaxed text-amber-900">
+          {locationNote ??
+            "Lokasi spesifik tidak ditemukan di peta Bogor, sehingga koordinat acuan umum Bogor digunakan."}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-800 px-2.5 py-0.5 text-[11px] font-bold text-white">
+          <CheckCircle2 className="h-3 w-3" />
+          Lokasi Terdeteksi di Bogor
+        </span>
+        <span className="font-mono text-[11px] text-emerald-800">
+          {spot.coords.lat.toFixed(4)}, {spot.coords.lon.toFixed(4)}
+        </span>
+      </div>
+      {resolvedLabel && (
+        <p className="mt-1.5 text-[11px] leading-relaxed text-emerald-900">
+          Cocok dengan: <span className="font-medium">{resolvedLabel}</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
 interface SpotMapPreviewProps {
   spot: BogorSpot;
 }
 
 function SpotMapPreview({ spot }: SpotMapPreviewProps) {
-  const embedUrl = `https://maps.google.com/maps?q=${spot.coords.lat},${spot.coords.lon}&z=14&output=embed`;
-  const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${spot.coords.lat},${spot.coords.lon}`;
+  const mapQuery = encodeURIComponent(`${spot.name} Bogor`);
+  const embedUrl = `https://maps.google.com/maps?q=${mapQuery}&z=14&output=embed`;
+  const directionsUrl = spot.id.startsWith("custom")
+    ? `https://www.google.com/maps/dir/?api=1&destination=${mapQuery}`
+    : `https://www.google.com/maps/dir/?api=1&destination=${spot.coords.lat},${spot.coords.lon}`;
 
   return (
     <div className="space-y-3">
@@ -308,6 +368,12 @@ export function SafetyDashboard({
                 {selectedSpot.roadAndTrail}
               </p>
             </div>
+            {selectedSpot.id !== "custom" && (
+              <LocationMatchBanner
+                spot={selectedSpot}
+                locationStatus="curated"
+              />
+            )}
             <SpotMapPreview spot={selectedSpot} />
           </div>
         </div>
@@ -331,7 +397,8 @@ export function SafetyDashboard({
   }
 
   // Result State
-  const { analysis, weather, spot } = result;
+  const { analysis, weather, spot, locationStatus, resolvedLabel, locationNote } =
+    result;
   const statusStyle = STATUS_STYLES[analysis.status];
   const StatusIcon = statusStyle.icon;
   const totalItems = analysis.packingList.length;
@@ -410,7 +477,13 @@ export function SafetyDashboard({
           </span>
         </div>
 
-        <div className="mt-4 border-t border-stone-200/70 pt-4">
+        <div className="mt-4 space-y-3 border-t border-stone-200/70 pt-4">
+          <LocationMatchBanner
+            spot={spot}
+            locationStatus={locationStatus}
+            resolvedLabel={resolvedLabel}
+            locationNote={locationNote}
+          />
           <SpotMapPreview spot={spot} />
         </div>
       </div>

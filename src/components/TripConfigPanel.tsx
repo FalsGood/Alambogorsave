@@ -34,15 +34,16 @@ import type {
 const TIME_SLOTS = ["06:00", "08:00", "10:00", "12:00", "14:00", "16:00"] as const;
 
 const GROUP_OPTIONS: GroupProfile[] = [
-  "Solo / Dewasa Fit",
-  "Keluarga & Anak",
-  "Pemula Trekking",
+  "Solo / Pasangan",
+  "Keluarga & Anak Kecil",
+  "Rombongan / Komunitas Trekking",
 ];
 
 const VEHICLE_OPTIONS: VehicleType[] = [
   "Motor Matic",
-  "Motor Kopling / Trail",
-  "Mobil Keluarga",
+  "Motor Manual / Kopling",
+  "Mobil",
+  "Transportasi Umum / Jalan Kaki",
 ];
 
 interface TripConfigPanelProps {
@@ -51,6 +52,8 @@ interface TripConfigPanelProps {
   maxDate: string;
   selectedSpotId: string;
   onSelectSpotId: (id: string) => void;
+  customSpotName: string | null;
+  onSelectCustomSpot: (name: string | null) => void;
   departureDate: string;
   onChangeDepartureDate: (val: string) => void;
   departureTime: string;
@@ -114,6 +117,8 @@ export function TripConfigPanel({
   maxDate,
   selectedSpotId,
   onSelectSpotId,
+  customSpotName,
+  onSelectCustomSpot,
   departureDate,
   onChangeDepartureDate,
   departureTime,
@@ -198,7 +203,7 @@ export function TripConfigPanel({
           </p>
         </div>
         <span className="rounded-lg bg-stone-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
-          14 Spot
+          {BOGOR_SPOTS.length} Spot
         </span>
       </div>
 
@@ -242,10 +247,41 @@ export function TripConfigPanel({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cari destinasi atau area (mis. Sentul, Salak, Puncak)..."
+            placeholder={`Cari ${BOGOR_SPOTS.length} spot atau ketik lokasi Bogor mana saja (mis. Curug Pangeran)...`}
             className="w-full rounded-xl border border-stone-200 bg-stone-50 py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700/20"
           />
         </div>
+
+        {searchQuery.trim().length > 0 && (
+          <button
+            type="button"
+            onClick={() => onSelectCustomSpot(searchQuery.trim())}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-left text-xs font-semibold text-emerald-900 transition hover:bg-emerald-100"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <MapPin className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+              <span>Gunakan Lokasi Ini: &ldquo;{searchQuery.trim()}&rdquo;</span>
+            </span>
+            <span className="shrink-0 rounded-md bg-emerald-800 px-2 py-0.5 text-[10px] font-bold text-white">
+              Cari di Bogor
+            </span>
+          </button>
+        )}
+
+        {customSpotName && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-700 bg-emerald-50/80 px-3.5 py-2 text-xs">
+            <span className="font-semibold text-emerald-950">
+              Lokasi Kustom Aktif: {customSpotName}
+            </span>
+            <button
+              type="button"
+              onClick={() => onSelectCustomSpot(null)}
+              className="font-semibold text-rose-600 hover:underline"
+            >
+              Reset
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Spot List */}
@@ -256,17 +292,21 @@ export function TripConfigPanel({
         <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
           {filteredSpots.length === 0 ? (
             <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50 p-4 text-center text-xs text-slate-500">
-              Tidak ada destinasi yang cocok dengan pencarian &ldquo;{searchQuery}
-              &rdquo;.
+              Tidak ada di daftar preset. Klik tombol{" "}
+              <strong>&ldquo;Gunakan Lokasi Ini&rdquo;</strong> di atas untuk
+              menganalisis <strong>{searchQuery}</strong> di Bogor!
             </div>
           ) : (
             filteredSpots.map((spot) => {
-              const isSelected = spot.id === selectedSpotId;
+              const isSelected = !customSpotName && spot.id === selectedSpotId;
               return (
                 <button
                   key={spot.id}
                   type="button"
-                  onClick={() => onSelectSpotId(spot.id)}
+                  onClick={() => {
+                    onSelectCustomSpot(null);
+                    onSelectSpotId(spot.id);
+                  }}
                   className={`w-full rounded-xl border p-3 text-left transition ${
                     isSelected
                       ? "border-emerald-700 bg-emerald-50/70 ring-1 ring-emerald-700"
@@ -425,7 +465,7 @@ export function TripConfigPanel({
           <Car className="h-3.5 w-3.5" />
           Jenis Kendaraan
         </label>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div className="grid grid-cols-2 gap-2">
           {VEHICLE_OPTIONS.map((option) => (
             <button
               key={option}
@@ -533,7 +573,7 @@ export function TripConfigPanel({
                 spotId: "curug-cikuluwung",
                 departureDate: upcomingDays[0].value,
                 departureTime: "15:00",
-                groupProfile: "Pemula Trekking",
+                groupProfile: "Solo / Pasangan",
                 vehicleType: "Motor Matic",
               });
             }}
@@ -550,8 +590,8 @@ export function TripConfigPanel({
                 spotId: "kebun-raya-bogor",
                 departureDate: upcomingDays[0].value,
                 departureTime: "07:00",
-                groupProfile: "Keluarga & Anak",
-                vehicleType: "Mobil Keluarga",
+                groupProfile: "Keluarga & Anak Kecil",
+                vehicleType: "Mobil",
               });
             }}
             className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50/50"
@@ -565,7 +605,7 @@ export function TripConfigPanel({
       <button
         type="button"
         onClick={onAnalyze}
-        disabled={isLoading || !selectedSpotId}
+        disabled={isLoading || (!selectedSpotId && !customSpotName)}
         className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-900 disabled:cursor-not-allowed disabled:opacity-60"
       >
         {isLoading ? (

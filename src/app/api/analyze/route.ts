@@ -1,10 +1,16 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI, Type, type Schema } from "@google/genai";
-import { BOGOR_SPOTS, type BogorSpot, type Coordinates } from "@/data/spotData";
+import {
+  BOGOR_SPOTS,
+  type BogorSpot,
+  type Coordinates,
+  type SpotCategory,
+} from "@/data/spotData";
 import type {
   AnalyzeRequest,
   AnalyzeResponse,
   GroupProfile,
+  LocationStatus,
   SafetyAnalysis,
   SafetyStatus,
   VehicleType,
@@ -13,6 +19,7 @@ import type {
 } from "@/types/safety";
 
 const OPEN_METEO_TIMEOUT_MS = 1500;
+const NOMINATIM_TIMEOUT_MS = 2000;
 const GEMINI_RACE_TIMEOUT_MS = 4000;
 const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
 
@@ -200,6 +207,121 @@ Aturan kategori: Curug (bobot hujan hulu/air bah & batu licin); Hutan Pinus & Bu
 Sertakan pengingat jam tutup gerbang (TNGHS/curug umumnya 15:30–16:00 WIB), Ganjil-Genap & One-Way jika area Puncak, serta evaluasi kendaraan (Motor Matic di turunan curam) & rombongan. Jika ada foto lapangan, inspeksi awan/air keruh/kabut/jalur licin.
 Skor: 75-100 AMAN, 45-74 WASPADA, 0-44 TUNDA KUNJUNGAN. Beri 5 item packingList ringkas dan 2 alternatif Bogor (mis. Kebun Raya Bogor / Situ Gede jika berisiko).`;
 
+interface NominatimResultItem {
+  lat?: string;
+  lon?: string;
+  display_name?: string;
+}
+
+export function inferCategoryFromName(name: string): SpotCategory {
+  const lower = name.toLowerCase();
+  if (lower.includes("curug") || lower.includes("air terjun") || lower.includes("leuwi")) {
+    return "Curug";
+  }
+  if (lower.includes("kawah") || lower.includes("gua") || lower.includes("goa")) {
+    return "Kawah & Gua";
+  }
+  if (
+    lower.includes("bukit") ||
+    lower.includes("gunung") ||
+    lower.includes("pinus") ||
+    lower.includes("puncak") ||
+    lower.includes("camp")
+  ) {
+    return "Hutan Pinus & Bukit";
+  }
+  return "Agrowisata, Taman & Budaya";
+}
+
+interface ResolvedCustomSpotResult {
+  spot: BogorSpot;
+  locationStatus: "geocoded" | "fallback_bogor";
+  resolvedLabel?: string;
+  locationNote?: string;
+}
+
+async function resolveCustomBogorSpot(
+  customSpotName: string
+): Promise<ResolvedCustomSpotResult> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), NOMINATIM_TIMEOUT_MS);
+
+  let lat = -6.65;
+  let lon = 106.78;
+  let area = "Bogor & Sekitarnya";
+  let locationStatus: "geocoded" | "fallback_bogor" = "fallback_bogor";
+  let resolvedLabel: string | undefined;
+  let locationNote: string | undefined =
+    "Lokasi spesifik tidak ditemukan di peta Bogor atau permintaan waktu habis, sehingga koordinat acuan umum Bogor digunakan.";
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
+      `${customSpotName} Bogor`
+    )}&bounded=1&viewbox=106.40,-6.20,107.25,-6.85&limit=1`;
+
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "AlamBogorSafe/1.0",
+      },
+      cache: "no-store",
+    });
+
+    if (response.ok) {
+      const results = (await response.json()) as NominatimResultItem[];
+      const match = results[0];
+      const parsedLat = match?.lat ? Number.parseFloat(match.lat) : Number.NaN;
+      const parsedLon = match?.lon ? Number.parseFloat(match.lon) : Number.NaN;
+
+      if (Number.isFinite(parsedLat) && Number.isFinite(parsedLon)) {
+        lat = Number(parsedLat.toFixed(4));
+        lon = Number(parsedLon.toFixed(4));
+        locationStatus = "geocoded";
+        resolvedLabel = match.display_name;
+        locationNote = undefined;
+        if (match.display_name) {
+          const parts = match.display_name
+            .split(",")
+            .map((part) => part.trim())
+            .filter(Boolean);
+          area = parts.slice(1, 3).join(", ") || parts[0] || area;
+        }
+      }
+    }
+  } catch {
+    // Graceful fallback to central Bogor highlands coordinates
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  const category = inferCategoryFromName(customSpotName);
+  const slug = customSpotName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+
+  return {
+    spot: {
+      id: `custom-${slug || "bogor"}`,
+      name: customSpotName,
+      category,
+      area,
+      elevation: "Menyesuaikan kontur lokasi",
+      elevationMeters:
+        category === "Curug" || category === "Hutan Pinus & Bukit" ? 650 : 350,
+      coords: { lat, lon },
+      referenceCoords: {
+        lat: Number((lat - 0.022).toFixed(4)),
+        lon: Number((lon + 0.012).toFixed(4)),
+      },
+      roadAndTrail: `Destinasi kustom di wilayah ${area}; perhatikan kondisi akses jalan lokal, kontur medan, dan perubahan cuaca mikro-iklim Bogor.`,
+    },
+    locationStatus,
+    resolvedLabel,
+    locationNote,
+  };
+}
+
 function normalizeStatus(score: number, rawStatus: string): SafetyStatus {
   if (
     rawStatus === "AMAN" ||
@@ -295,14 +417,14 @@ function buildDynamicFallbackAnalysis(
   }
 
   if (
-    (groupProfile === "Keluarga & Anak" ||
-      groupProfile === "Pemula Trekking") &&
+    (groupProfile === "Keluarga & Anak Kecil" ||
+      groupProfile === "Rombongan / Komunitas Trekking") &&
     (spot.category === "Curug" ||
       spot.category === "Kawah & Gua" ||
       spot.elevationMeters >= 750 ||
       isRainActive)
   ) {
-    score -= 8;
+    score -= groupProfile === "Keluarga & Anak Kecil" ? 10 : 6;
   }
 
   const safetyScore = Math.max(10, Math.min(96, Math.round(score)));
@@ -337,18 +459,20 @@ function buildDynamicFallbackAnalysis(
   const vehicleNote =
     vehicleType === "Motor Matic"
       ? spot.elevationMeters >= 600 || isRainActive
-        ? "Penggunaan Motor Matic membutuhkan kewaspadaan ekstra pada turunan curam (risiko rem panas/brake fade) dan permukaan licin."
+        ? "Penggunaan Motor Matic membutuhkan kewaspadaan ekstra pada turunan curam (risiko rem panas/brake fade tanpa engine braking) dan permukaan licin."
         : "Motor Matic cukup memadai untuk akses ini selama kondisi rem dan ban tetap prima."
-      : vehicleType === "Motor Kopling / Trail"
-        ? "Motor Kopling / Trail lebih siap menghadapi tanjakan, namun tetap jaga jarak pengereman bila jalur basah."
-        : "Mobil Keluarga nyaman hingga area parkir utama, namun perhatikan lebar jalan akses dan kepadatan lalu lintas.";
+      : vehicleType === "Motor Manual / Kopling"
+        ? "Motor Manual / Kopling lebih siap menghadapi tanjakan dan dapat memanfaatkan engine braking saat turunan, namun tetap jaga jarak pengereman bila jalur basah."
+        : vehicleType === "Mobil"
+          ? "Mobil nyaman hingga area parkir utama, namun perhatikan lebar jalan desa/sempit dan kepadatan lalu lintas."
+          : "Untuk Transportasi Umum / Jalan Kaki, cek ketersediaan angkot/ojek lokal dari titik turun utama dan siapkan pelindung hujan karena paparan langsung cuaca.";
 
   const groupNote =
-    groupProfile === "Keluarga & Anak"
-      ? " Untuk rombongan Keluarga & Anak, prioritaskan jalur landai dan batasi aktivitas di tepi tebing/aliran air."
-      : groupProfile === "Pemula Trekking"
-        ? " Untuk Pemula Trekking, atur ritme jalan dan gunakan alas kaki berdaya cengkeram baik."
-        : " Rombongan dewasa fit tetap disarankan memantau perubahan cuaca sebelum masuk jalur inti.";
+    groupProfile === "Keluarga & Anak Kecil"
+      ? " Untuk Keluarga & Anak Kecil, prioritaskan jalur landai, bawa pakaian hangat/cadangan untuk suhu dingin, dan hindari area tebing/aliran air licin."
+      : groupProfile === "Rombongan / Komunitas Trekking"
+        ? " Untuk Rombongan / Komunitas Trekking, jaga koordinasi barisan (leader & sweeper), bawa P3K kelompok, dan patuhi batas waktu turun sebelum gelap."
+        : " Untuk Solo / Pasangan, pastikan mengabarkan rencana perjalanan ke kerabat dan pantau perubahan cuaca sebelum masuk jalur inti.";
 
   const vehicleAndGroupAdvice = `${vehicleNote}${groupNote}`;
 
@@ -458,6 +582,7 @@ export async function POST(request: Request) {
 
     const {
       spotId,
+      customSpotName,
       departureDate,
       departureTime,
       groupProfile,
@@ -465,8 +590,10 @@ export async function POST(request: Request) {
       fieldImage,
     } = body;
 
+    const trimmedCustomName = customSpotName?.trim() ?? "";
+
     if (
-      !spotId ||
+      (!spotId && !trimmedCustomName) ||
       !departureDate ||
       !departureTime ||
       !groupProfile ||
@@ -495,12 +622,25 @@ export async function POST(request: Request) {
       );
     }
 
-    const spot = BOGOR_SPOTS.find((item) => item.id === spotId);
-    if (!spot) {
-      return NextResponse.json(
-        { error: `Destinasi dengan ID "${spotId}" tidak ditemukan.` },
-        { status: 400 }
-      );
+    let spot: BogorSpot | undefined;
+    let locationStatus: LocationStatus = "curated";
+    let resolvedLabel: string | undefined;
+    let locationNote: string | undefined;
+
+    if (trimmedCustomName) {
+      const resolved = await resolveCustomBogorSpot(trimmedCustomName);
+      spot = resolved.spot;
+      locationStatus = resolved.locationStatus;
+      resolvedLabel = resolved.resolvedLabel;
+      locationNote = resolved.locationNote;
+    } else {
+      spot = BOGOR_SPOTS.find((item) => item.id === spotId);
+      if (!spot) {
+        return NextResponse.json(
+          { error: `Destinasi dengan ID "${spotId}" tidak ditemukan.` },
+          { status: 400 }
+        );
+      }
     }
 
     const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -519,7 +659,11 @@ export async function POST(request: Request) {
       Boolean(fieldImage?.mimeType) &&
       /^image\/(jpeg|png|webp)$/.test(fieldImage?.mimeType ?? "");
 
-    const cacheKey = `${spotId}|${departureDate}|${departureTime}|${groupProfile}|${vehicleType}|${
+    const spotCacheKey = trimmedCustomName
+      ? `custom:${trimmedCustomName.toLowerCase()}`
+      : spot.id;
+
+    const cacheKey = `${spotCacheKey}|${departureDate}|${departureTime}|${groupProfile}|${vehicleType}|${
       hasFieldImage && fieldImage ? fieldImage.data.slice(-24) : "no-img"
     }`;
 
@@ -663,7 +807,14 @@ Cuaca hulu${refWeather.isFallback ? " (fallback)" : ""}: ${refWeather.temp}°C, 
       );
     }
 
-    const payload: AnalyzeResponse = { analysis, weather, spot };
+    const payload: AnalyzeResponse = {
+      analysis,
+      weather,
+      spot,
+      locationStatus,
+      ...(resolvedLabel ? { resolvedLabel } : {}),
+      ...(locationNote ? { locationNote } : {}),
+    };
     analyzeCache.set(cacheKey, {
       data: payload,
       expiresAt: Date.now() + CACHE_TTL_MS,

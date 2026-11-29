@@ -5,7 +5,7 @@ import { HeroBanner } from "@/components/HeroBanner";
 import { Navbar } from "@/components/Navbar";
 import { SafetyDashboard } from "@/components/SafetyDashboard";
 import { TripConfigPanel } from "@/components/TripConfigPanel";
-import { BOGOR_SPOTS } from "@/data/spotData";
+import { BOGOR_SPOTS, type BogorSpot } from "@/data/spotData";
 import type { DepartureDateConfig } from "@/lib/dateUtils";
 import type {
   AnalyzeRequest,
@@ -23,31 +23,46 @@ export function HomeClient({ dateConfig }: HomeClientProps) {
   const [selectedSpotId, setSelectedSpotId] = useState<string>(
     BOGOR_SPOTS[0].id
   );
+  const [customSpotName, setCustomSpotName] = useState<string | null>(null);
   const [departureDate, setDepartureDate] = useState<string>(
     dateConfig.minDate
   );
   const [departureTime, setDepartureTime] = useState<string>("08:00");
   const [groupProfile, setGroupProfile] =
-    useState<GroupProfile>("Keluarga & Anak");
+    useState<GroupProfile>("Keluarga & Anak Kecil");
   const [vehicleType, setVehicleType] =
-    useState<VehicleType>("Mobil Keluarga");
+    useState<VehicleType>("Mobil");
   const [fieldImage, setFieldImage] = useState<FieldImagePayload | null>(null);
 
   const [result, setResult] = useState<AnalyzeResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const selectedSpot = useMemo(
-    () =>
-      BOGOR_SPOTS.find((spot) => spot.id === selectedSpotId) ?? BOGOR_SPOTS[0],
-    [selectedSpotId]
-  );
+  const selectedSpot = useMemo<BogorSpot>(() => {
+    if (customSpotName) {
+      return {
+        id: "custom",
+        name: customSpotName,
+        category: "Agrowisata, Taman & Budaya",
+        area: "Kota / Kabupaten Bogor (Lokasi Kustom)",
+        elevation: "Menyesuaikan kontur lokasi",
+        elevationMeters: 500,
+        coords: { lat: -6.65, lon: 106.78 },
+        referenceCoords: { lat: -6.672, lon: 106.792 },
+        roadAndTrail:
+          "Koordinat & prakiraan cuaca titik + hulu akan diselesaikan otomatis saat Anda menekan Analisis Keamanan Jalur.",
+      };
+    }
+    return (
+      BOGOR_SPOTS.find((spot) => spot.id === selectedSpotId) ?? BOGOR_SPOTS[0]
+    );
+  }, [customSpotName, selectedSpotId]);
 
   const runAnalysis = async (payload: AnalyzeRequest) => {
     setIsLoading(true);
     setError(null);
     try {
-      const response = await fetch("/api/analyze", {
+      const response = await fetch("/api/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -77,7 +92,9 @@ export function HomeClient({ dateConfig }: HomeClientProps) {
 
   const handleAnalyze = () => {
     void runAnalysis({
-      spotId: selectedSpotId,
+      ...(customSpotName
+        ? { customSpotName }
+        : { spotId: selectedSpotId }),
       departureDate,
       departureTime,
       groupProfile,
@@ -87,7 +104,8 @@ export function HomeClient({ dateConfig }: HomeClientProps) {
   };
 
   const handleApplyPreset = (preset: AnalyzeRequest) => {
-    setSelectedSpotId(preset.spotId);
+    setCustomSpotName(null);
+    setSelectedSpotId(preset.spotId ?? BOGOR_SPOTS[0].id);
     setDepartureDate(preset.departureDate);
     setDepartureTime(preset.departureTime);
     setGroupProfile(preset.groupProfile);
@@ -109,6 +127,8 @@ export function HomeClient({ dateConfig }: HomeClientProps) {
               maxDate={dateConfig.maxDate}
               selectedSpotId={selectedSpotId}
               onSelectSpotId={setSelectedSpotId}
+              customSpotName={customSpotName}
+              onSelectCustomSpot={setCustomSpotName}
               departureDate={departureDate}
               onChangeDepartureDate={setDepartureDate}
               departureTime={departureTime}
